@@ -1,6 +1,10 @@
 # Portfolio Investment Agent
 
-Research app for the current Dow 30. It downloads daily prices and compares portfolio strategies with SPY and DIA.
+Research app for historical DJIA portfolios. It downloads daily prices and compares portfolio strategies with SPY and DIA.
+
+Backtests use the DJIA members eligible on each decision date. Coverage is 2020-08-31 through 2026-12-03, from the S&P Dow Jones Indices announcements cited in `data/djia.py`. The app does not keep today's fixed constituent list as a second backtest mode. Dates outside that coverage are rejected. Market Explorer still shows the current Dow 30.
+
+A removed stock is sold at the next monthly decision by equal-weight rebalancing, momentum, and the LLM strategies. Buy and hold keeps the stocks bought on the opening date. If yfinance has no price history for a constituent, that ticker is left out of every strategy. The results name it. The exclusion can bias performance, and no replacement is added. A network or rate-limit failure stops the backtest instead of dropping the stock. A few missing days omit those sessions only; a stock that is already held is not sold because one close is missing. DowDuPont (DWDP) and United Technologies (UTX) have no Yahoo history, which is why membership before 2020-08-31 is not encoded.
 
 ## Run
 
@@ -32,7 +36,7 @@ Leave them unset to run without tracing. The OpenAI key is not sent to Langfuse.
 
 ## Layout
 
-- `data/` defines the current Dow 30 catalogue in code and downloads split-adjusted closes and cash dividends.
+- `data/` defines the current Dow 30 catalogue used by Market Explorer, the verified DJIA membership used by backtests, and the price download.
 - `strategies/` decide target portfolio weights. They do not trade or account for fees.
 - `backtesting/` simulates those weights: trades, the 0.1% fee, dividends, cash, and benchmarks.
 - `ui/` is the Streamlit interface. `app.py` starts it.

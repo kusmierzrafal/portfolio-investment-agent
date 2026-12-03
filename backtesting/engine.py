@@ -12,7 +12,8 @@ from datetime import date
 
 import pandas as pd
 
-from data.market import DOW_30, download_closes_and_dividends
+from data.djia import COVERED_END, COVERED_START, HISTORICAL_TICKERS
+from data.market import MarketDataError, PriceHistoryUnavailable, download_daily_history
 
 FEE_RATE = 0.001
 BENCHMARKS: tuple[str, ...] = ("SPY", "DIA")
@@ -90,12 +91,14 @@ def load_backtest_inputs(
     end: date,
     initial_capital: float,
     history_start: date | None = None,
-) -> tuple[tuple[str, ...], pd.DataFrame, pd.DataFrame]:
+) -> tuple[tuple[str, ...], pd.DataFrame, pd.DataFrame, tuple[str, ...]]:
     """Validate one request and download its closes and dividends once.
 
     Several strategies can then be simulated from the returned frames.
     ``history_start`` downloads earlier sessions when a signal needs them.
-    Portfolio valuation still begins at ``start``.
+    Portfolio valuation still begins at ``start``. A constituent with no
+    price history is returned in the excluded tuple and is not downloaded
+    again. A network or rate-limit failure still raises.
     """
     selected = _validate_request(symbols, start, end, initial_capital)
     download_start = start if history_start is None else history_start
@@ -103,9 +106,53 @@ def load_backtest_inputs(
         not isinstance(history_start, date) or history_start > start
     ):
         raise ValueError("The history start must be on or before the start date.")
-    needed = list(selected) + [symbol for symbol in BENCHMARKS if symbol not in selected]
-    prices, dividends = download_closes_and_dividends(needed, download_start, end)
-    return selected, prices, dividends
+    histories: dict[str, pd.DataFrame] = {}
+    excluded: list[str] = []
+    for symbol in selected:
+        try:
+            histories[symbol] = download_daily_history(symbol, download_start, end)
+        except PriceHistoryUnavailable:
+            excluded.append(symbol)
+    if not histories:
+        raise MarketDataError(
+            "No DJIA constituent has a price history for this date range, "
+            "so the backtest cannot run."
+        )
+    for symbol in BENCHMARKS:
+        if symbol not in histories:
+            histories[symbol] = download_daily_history(symbol, download_start, end)
+    closes = {symbol: history["Close"] for symbol, history in histories.items()}
+    dividends = {
+        symbol: history["Dividends"] if "Dividends" in history.columns else pd.Series(0.0, index=history.index)
+        for symbol, history in histories.items()
+    }
+    kept = tuple(symbol for symbol in selected if symbol in histories)
+    return kept, pd.DataFrame(closes), pd.DataFrame(dividends), tuple(excluded)
+
+
+def _valuation_sessions(window: pd.DataFrame, members_on) -> pd.DatetimeIndex:
+    """Return sessions that can be valued without inventing a close.
+
+    Benchmarks and that day's members need a positive close. A member of an
+    included session stays required afterwards, so a later missing close skips
+    the session instead of valuing a held stock without a price.
+    """
+    benchmarks = list(BENCHMARKS)
+    benchmark_ok = (window[benchmarks].notna() & (window[benchmarks] > 0)).all(axis=1)
+    required: set[str] = set()
+    included: list[bool] = []
+    for when in window.index:
+        names = members_on(when)
+        if not names:
+            included.append(False)
+            continue
+        candidate = required | set(names)
+        values = window.loc[when, list(candidate)]
+        good = bool(benchmark_ok.loc[when]) and bool((values.notna() & (values > 0)).all())
+        included.append(good)
+        if good:
+            required = candidate
+    return window.index[included]
 
 
 def simulate(
@@ -116,6 +163,7 @@ def simulate(
     start: date,
     end: date,
     decide,
+    eligible=None,
 ) -> BacktestResult:
     """Simulate one strategy from split-adjusted closes and cash dividends.
 
@@ -127,6 +175,15 @@ def simulate(
     common session and at the close of the first common session of each
     later month. Trades use that session's close. A dividend on a decision
     session belongs to the shares held before the trade.
+
+    ``eligible(date)`` returns the stocks that may be bought that day. When
+    it is omitted, every selected symbol is eligible throughout. Weights
+    returned for a decision cover the eligible stocks; every other selected
+    symbol is a zero target and is sold if that decision trades. A decision
+    that returns None does not trade. A session is reported only when the
+    benchmarks, the stocks eligible that day, and the stocks eligible on an
+    earlier reported session all have a positive close. A missing close skips
+    that session.
     """
     if not isinstance(start, date) or not isinstance(end, date):
         raise ValueError("Choose a start date and an end date.")
@@ -139,7 +196,18 @@ def simulate(
 
     closes = _normalize_frame(prices, "Price data")
     dividend_frame = _normalize_frame(dividends, "Dividend data")
-    required = list(selected) + [symbol for symbol in BENCHMARKS if symbol not in selected]
+    selected_set = set(selected)
+
+    def members_on(when: pd.Timestamp) -> tuple[str, ...]:
+        if eligible is None:
+            return selected
+        names = tuple(eligible(pd.Timestamp(when).date()))
+        unknown = [symbol for symbol in names if symbol not in selected_set]
+        if unknown:
+            raise BacktestError(f"No price column for eligible stocks: {', '.join(unknown)}.")
+        return names
+
+    required = list(selected) + [symbol for symbol in BENCHMARKS if symbol not in selected_set]
     missing = [symbol for symbol in required if symbol not in closes.columns]
     if missing:
         raise BacktestError(f"Missing price data for {', '.join(missing)}.")
@@ -153,12 +221,16 @@ def simulate(
     if empty:
         raise BacktestError(f"No closing prices in range for {', '.join(empty)}.")
 
-    available = (window[required].notna() & (window[required] > 0)).all(axis=1)
-    valuation_dates = window.index[available]
+    valuation_dates = _valuation_sessions(window, members_on)
     if len(valuation_dates) == 0:
+        detail = (
+            "every selected stock"
+            if eligible is None
+            else "every stock eligible on or before that session"
+        )
         raise BacktestError(
             "No common session in the selected range with a closing price "
-            "for every selected stock and both benchmarks."
+            f"for {detail} and both benchmarks."
         )
 
     purchase_date = valuation_dates[0]
@@ -183,12 +255,21 @@ def simulate(
                     current,
                 )
         if current == purchase_date or _is_rebalance_date(current, purchase_date, valuation_dates):
-            history = closes.loc[closes.index < current, list(selected)].copy()
-            weights = decide(current, history, selected, current == purchase_date)
+            names = members_on(current)
+            history = closes.loc[closes.index < current, list(names)].copy()
+            weights = decide(current, history, names, current == purchase_date)
             if weights is not None:
-                trade_prices = {
-                    symbol: float(closes.loc[current, symbol]) for symbol in selected
-                }
+                trade_prices = {}
+                eligible_names = set(names)
+                for symbol in selected:
+                    price = closes.loc[current, symbol]
+                    if pd.notna(price) and float(price) > 0.0:
+                        trade_prices[symbol] = float(price)
+                    elif abs(shares[symbol]) <= _DUST and symbol not in eligible_names:
+                        trade_prices[symbol] = 1.0
+                    else:
+                        when = pd.Timestamp(current).date().isoformat()
+                        raise BacktestError(f"No closing price for {symbol} on {when}.")
                 targets, trade_order = _target_weights(weights, selected)
                 if current == purchase_date:
                     opening_weights = targets
@@ -202,9 +283,20 @@ def simulate(
                     current,
                 )
                 transactions.extend(trades)
-        equity = sum(
-            shares[symbol] * float(closes.loc[current, symbol]) for symbol in selected
-        )
+        if eligible is None:
+            equity = sum(
+                shares[symbol] * float(closes.loc[current, symbol]) for symbol in selected
+            )
+        else:
+            equity = 0.0
+            for symbol in selected:
+                if abs(shares[symbol]) <= _DUST:
+                    continue
+                price = closes.loc[current, symbol]
+                if pd.isna(price) or not float(price) > 0.0:
+                    when = pd.Timestamp(current).date().isoformat()
+                    raise BacktestError(f"No closing price for held {symbol} on {when}.")
+                equity += shares[symbol] * float(price)
         portfolio.append(equity + cash)
         previous = current
 
@@ -419,9 +511,14 @@ def _validate_request(
     selected = _clean_symbols(symbols)
     if any(symbol in BENCHMARKS for symbol in selected):
         raise ValueError("SPY and DIA are benchmarks, not portfolio stocks.")
-    unknown = [symbol for symbol in selected if symbol not in DOW_30]
+    if start < COVERED_START or end > COVERED_END:
+        raise ValueError(
+            "DJIA membership is verified only from "
+            f"{COVERED_START.isoformat()} through {COVERED_END.isoformat()}."
+        )
+    unknown = [symbol for symbol in selected if symbol not in HISTORICAL_TICKERS]
     if unknown:
-        raise ValueError(f"Unknown Dow 30 ticker: {', '.join(unknown)}.")
+        raise ValueError(f"Unknown DJIA ticker: {', '.join(unknown)}.")
     return selected
 
 

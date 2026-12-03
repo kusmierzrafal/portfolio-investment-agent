@@ -12,12 +12,14 @@ from backtesting.engine import (
     BacktestError,
     BacktestResult,
     Holding,
+    _valuation_sessions,
     load_backtest_inputs,
     maximum_drawdown,
     simulate,
     total_return,
 )
-from data.market import DOW_30, MarketDataError
+from data.djia import constituents_available, constituents_for_range
+from data.market import MarketDataError
 from strategies.equal_weight import buy_and_hold_decision, monthly_rebalance_decision
 from strategies.llm import (
     DEFAULT_MODEL,
@@ -51,16 +53,8 @@ def show_backtest() -> None:
         key="backtest_strategies",
     )
     strategies = [name for name in STRATEGIES if name in chosen]
-    st.caption("Compare the selected Dow 30 strategies with SPY and DIA.")
-    tickers = list(DOW_30)
+    st.caption("Compare historical DJIA strategies with SPY and DIA.")
     with st.form("backtest"):
-        selected = st.multiselect(
-            "Stocks",
-            options=tickers,
-            format_func=lambda symbol: f"{symbol} — {DOW_30[symbol]}",
-            placeholder="Select Dow 30 stocks",
-            key="backtest_symbols",
-        )
         start_column, end_column = st.columns(2)
         with start_column:
             start = st.date_input("Start date", value=DEFAULT_START, key="backtest_start")
@@ -91,19 +85,20 @@ def show_backtest() -> None:
     if not submitted and st.session_state.get("backtest_shown_strategies") != tuple(strategies):
         st.session_state.pop("backtest_results", None)
         st.session_state.pop("backtest_shown_strategies", None)
+        st.session_state.pop("backtest_exclusions", None)
 
     guidance = st.empty()
     if submitted:
         if not strategies:
             st.session_state.pop("backtest_results", None)
             st.session_state.pop("backtest_shown_strategies", None)
+            st.session_state.pop("backtest_exclusions", None)
             st.error("Select at least one strategy.")
             return
         guidance.empty()
         try:
             if any(name in LLM_STRATEGIES for name in strategies):
-                results = _run_llm_backtest(
-                    selected,
+                results, excluded = _run_llm_backtest(
                     start,
                     end,
                     capital,
@@ -113,8 +108,7 @@ def show_backtest() -> None:
                 )
             else:
                 with st.spinner("Downloading prices and running the backtest..."):
-                    results = _run_selected(
-                        selected,
+                    results, excluded = _run_selected(
                         start,
                         end,
                         capital,
@@ -125,25 +119,27 @@ def show_backtest() -> None:
         except ValueError as exc:
             st.session_state.pop("backtest_results", None)
             st.session_state.pop("backtest_shown_strategies", None)
+            st.session_state.pop("backtest_exclusions", None)
             st.error(str(exc))
             return
         except (MarketDataError, BacktestError) as exc:
             st.session_state.pop("backtest_results", None)
             st.session_state.pop("backtest_shown_strategies", None)
+            st.session_state.pop("backtest_exclusions", None)
             st.warning(str(exc))
             return
         st.session_state["backtest_results"] = results
         st.session_state["backtest_shown_strategies"] = tuple(strategies)
+        st.session_state["backtest_exclusions"] = excluded
 
     results = st.session_state.get("backtest_results")
     if not results:
-        guidance.info("Select at least one stock and one strategy, then run the backtest.")
+        guidance.info("Select at least one strategy, then run the backtest.")
         return
     _show_backtest_result(results)
 
 
 def _run_selected(
-    symbols: list[str],
     start: date,
     end: date,
     capital: float,
@@ -152,7 +148,8 @@ def _run_selected(
     model: str,
     api_key: str,
     progress: "_LlmProgress | None" = None,
-) -> list[tuple[str, BacktestResult]]:
+) -> tuple[list[tuple[str, BacktestResult]], tuple[str, ...]]:
+    symbols = list(constituents_for_range(start, end))
     history_start = None
     if MOMENTUM in strategies:
         history_start = start - timedelta(days=MOMENTUM_WARMUP_DAYS)
@@ -164,15 +161,16 @@ def _run_selected(
         history_start = llm_start if history_start is None else min(history_start, llm_start)
     if progress is not None:
         progress.downloading()
-    selected, prices, dividends = load_backtest_inputs(
+    selected, prices, dividends, excluded = load_backtest_inputs(
         symbols,
         start,
         end,
         capital,
         history_start=history_start,
     )
+    eligible = lambda as_of: constituents_available(as_of, selected)
     if progress is not None:
-        progress.ready(prices, selected, start, end, len(llm_names))
+        progress.ready(prices, selected, start, end, len(llm_names), eligible)
     decisions = {
         BUY_AND_HOLD: buy_and_hold_decision,
         MONTHLY_REBALANCE: monthly_rebalance_decision,
@@ -192,19 +190,32 @@ def _run_selected(
         if name in LLM_STRATEGIES:
             with strategy_span(name):
                 result = simulate(
-                    prices, dividends, selected, capital, start, end, decisions[name]
+                    prices,
+                    dividends,
+                    selected,
+                    capital,
+                    start,
+                    end,
+                    decisions[name],
+                    eligible,
                 )
         else:
             result = simulate(
-                prices, dividends, selected, capital, start, end, decisions[name]
+                prices,
+                dividends,
+                selected,
+                capital,
+                start,
+                end,
+                decisions[name],
+                eligible,
             )
         results.append((name, result))
     _require_shared_calendar(results)
-    return results
+    return results, excluded
 
 
 def _run_llm_backtest(
-    symbols: list[str],
     start: date,
     end: date,
     capital: float,
@@ -212,14 +223,13 @@ def _run_llm_backtest(
     *,
     model: str,
     api_key: str,
-) -> list[tuple[str, BacktestResult]]:
+) -> tuple[list[tuple[str, BacktestResult]], tuple[str, ...]]:
     with st.status("Running the backtest.", expanded=True) as status:
         progress = _LlmProgress(status)
         llm_names = [name for name in strategies if name in LLM_STRATEGIES]
         try:
             with backtest_trace(model.strip(), llm_names):
-                results = _run_selected(
-                    symbols,
+                results, excluded = _run_selected(
                     start,
                     end,
                     capital,
@@ -232,7 +242,7 @@ def _run_llm_backtest(
             progress.fail()
             raise
         progress.finish()
-        return results
+        return results, excluded
 
 
 def llm_decision_dates(
@@ -240,26 +250,32 @@ def llm_decision_dates(
     symbols: tuple[str, ...] | list[str],
     start: date,
     end: date,
+    eligible=None,
 ) -> list[pd.Timestamp]:
     """Sessions where the engine asks for a decision.
 
     That is the first common session in the range, then the first common
-    session of each later month. A session counts only when every selected
-    stock and both benchmarks have a positive close.
+    session of each later month. A session counts only when it can be valued.
+    Without ``eligible``, every listed symbol is eligible.
     """
-    required = list(symbols) + [symbol for symbol in BENCHMARKS if symbol not in symbols]
     closes = prices.copy()
     closes.index = pd.DatetimeIndex(pd.to_datetime(closes.index))
     if closes.index.tz is not None:
         closes.index = closes.index.tz_localize(None)
     closes.index = closes.index.normalize()
     closes = closes.sort_index()
-    window = closes.loc[
-        (closes.index >= pd.Timestamp(start)) & (closes.index <= pd.Timestamp(end)),
-        required,
-    ]
-    available = (window.notna() & (window > 0)).all(axis=1)
-    dates = window.index[available]
+    span = (closes.index >= pd.Timestamp(start)) & (closes.index <= pd.Timestamp(end))
+    window = closes.loc[span]
+
+    def members_on(when: pd.Timestamp) -> tuple[str, ...]:
+        if eligible is None:
+            return tuple(symbols)
+        names = tuple(eligible(pd.Timestamp(when).date()))
+        if any(symbol not in window.columns for symbol in names):
+            return ()
+        return names
+
+    dates = _valuation_sessions(window, members_on)
     if len(dates) == 0:
         return []
     purchase = dates[0]
@@ -279,9 +295,10 @@ def expected_llm_calls(
     start: date,
     end: date,
     strategy_count: int,
+    eligible=None,
 ) -> int:
     """Monthly decision dates times the number of selected LLM strategies."""
-    return len(llm_decision_dates(prices, symbols, start, end)) * strategy_count
+    return len(llm_decision_dates(prices, symbols, start, end, eligible)) * strategy_count
 
 
 def track_llm_decision(decide, on_waiting, on_completed):
@@ -310,8 +327,8 @@ class _LlmProgress:
             expanded=True,
         )
 
-    def ready(self, prices, symbols, start: date, end: date, strategy_count: int) -> None:
-        self.total = expected_llm_calls(prices, symbols, start, end, strategy_count)
+    def ready(self, prices, symbols, start: date, end: date, strategy_count: int, eligible=None) -> None:
+        self.total = expected_llm_calls(prices, symbols, start, end, strategy_count, eligible)
         self.status.update(label=self._text(), state="running", expanded=True)
         self.bar = self.status.progress(0.0, text=self._text())
 
@@ -380,6 +397,20 @@ def _require_shared_calendar(results: list[tuple[str, BacktestResult]]) -> None:
             )
 
 
+def _show_data_quality_note() -> None:
+    excluded = st.session_state.get("backtest_exclusions") or ()
+    if not excluded:
+        return
+    listed = ", ".join(excluded)
+    noun = "this constituent" if len(excluded) == 1 else "these constituents"
+    st.caption(
+        f"Data quality: {listed} excluded. "
+        f"yfinance returned no price history for {noun} over the downloaded range. "
+        "No prices were filled in and no replacement stock was added. "
+        "Leaving them out can bias the results."
+    )
+
+
 def _show_backtest_result(results: list[tuple[str, BacktestResult]]) -> None:
     first = results[0][1]
     names = [name for name, _ in results]
@@ -414,6 +445,11 @@ def _show_backtest_result(results: list[tuple[str, BacktestResult]]) -> None:
             "Momentum Monthly selects two stocks on that session and on the "
             "first common session of each later month."
         )
+    st.caption(
+        "Valued from "
+        f"{first.values.index[0].date().isoformat()} through "
+        f"{first.values.index[-1].date().isoformat()}."
+    )
 
     chart = pd.DataFrame(index=first.values.index)
     rows = []
@@ -455,6 +491,7 @@ def _show_backtest_result(results: list[tuple[str, BacktestResult]]) -> None:
             st.session_state["backtest_detail_strategy"] = names[0]
         detail_name = st.selectbox("Details", names, key="backtest_detail_strategy")
     _show_strategy_details(detail_name, dict(results)[detail_name])
+    _show_data_quality_note()
 
 
 def _summary_row(name: str, series: pd.Series, initial_capital: float) -> dict:

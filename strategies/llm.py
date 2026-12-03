@@ -24,7 +24,7 @@ from openai import (
 )
 
 from backtesting.engine import BacktestError, CASH
-from data.market import DOW_30
+from data.djia import company_name
 from strategies.tracing import traced_decision
 
 _call_usage: ContextVar[tuple[dict[str, int] | None, dict[str, float] | None] | None] = ContextVar(
@@ -148,7 +148,7 @@ def build_allocation_request(
         text = ", ".join(f"{value:.6f}" for value in window[symbol])
         series.append(text)
         if identified:
-            lines.append(f"{asset_id} {symbol} {DOW_30[symbol]}")
+            lines.append(f"{asset_id} {symbol} {company_name(symbol, as_of)}")
         else:
             lines.append(asset_id)
         lines.append(text)

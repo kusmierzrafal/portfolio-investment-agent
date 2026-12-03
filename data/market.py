@@ -6,6 +6,7 @@ from datetime import date, timedelta
 
 import pandas as pd
 import yfinance as yf
+from yfinance.exceptions import YFPricesMissingError, YFTzMissingError
 
 # Current constituents only. This is not historical index membership.
 DOW_30: dict[str, str] = {
@@ -57,6 +58,17 @@ class MarketDataError(Exception):
     """Daily prices could not be retrieved."""
 
 
+class PriceHistoryUnavailable(MarketDataError):
+    """yfinance has no price history for this symbol. This is not a network failure."""
+
+    def __init__(self, symbol: str, start: date, end: date) -> None:
+        self.symbol = symbol
+        super().__init__(
+            f"No price history is available for {symbol} "
+            f"from {start.isoformat()} to {end.isoformat()}."
+        )
+
+
 def download_daily_history(ticker: str, start: date, end: date) -> pd.DataFrame:
     """Download daily prices for one ticker from ``start`` through ``end``.
 
@@ -70,7 +82,8 @@ def download_daily_history(ticker: str, start: date, end: date) -> pd.DataFrame:
 
     Raises:
         ValueError: The ticker or the date range is invalid.
-        MarketDataError: The download failed or returned no prices.
+        MarketDataError: The download failed.
+        PriceHistoryUnavailable: yfinance returned no price history for this symbol.
     """
     symbol = ticker.strip().upper()
     if not symbol:
@@ -81,6 +94,11 @@ def download_daily_history(ticker: str, start: date, end: date) -> pd.DataFrame:
         raise ValueError("The end date must be on or after the start date.")
 
     request_end = end + timedelta(days=1)
+    # yfinance hides missing-ticker and transport errors behind an empty frame
+    # unless this flag is off. Rate limits still raise.
+    debug = yf.config.debug
+    hidden = debug.hide_exceptions
+    debug.hide_exceptions = False
     try:
         frame = yf.Ticker(symbol).history(
             start=start,
@@ -89,11 +107,19 @@ def download_daily_history(ticker: str, start: date, end: date) -> pd.DataFrame:
             auto_adjust=False,
             actions=True,
         )
+    except (YFTzMissingError, YFPricesMissingError) as exc:
+        raise PriceHistoryUnavailable(symbol, start, end) from exc
     except Exception as exc:
+        # A missing ticker can 404 during yfinance's timezone lookup.
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status == 404:
+            raise PriceHistoryUnavailable(symbol, start, end) from exc
         raise MarketDataError(f"Could not download prices for {symbol}.") from exc
+    finally:
+        debug.hide_exceptions = hidden
 
     if not isinstance(frame, pd.DataFrame) or frame.empty:
-        raise MarketDataError(_unavailable(symbol, start, end))
+        raise PriceHistoryUnavailable(symbol, start, end)
 
     if isinstance(frame.columns, pd.MultiIndex):
         frame = frame.copy()
@@ -101,7 +127,7 @@ def download_daily_history(ticker: str, start: date, end: date) -> pd.DataFrame:
 
     columns = [column for column in _PRICE_COLUMNS if column in frame.columns]
     if any(column not in columns for column in ("Open", "High", "Low", "Close")):
-        raise MarketDataError(_unavailable(symbol, start, end))
+        raise MarketDataError(f"Could not download prices for {symbol}.")
 
     history = frame.loc[:, columns].copy()
     history.index = pd.DatetimeIndex(pd.to_datetime(history.index))
@@ -111,7 +137,7 @@ def download_daily_history(ticker: str, start: date, end: date) -> pd.DataFrame:
     history = history.sort_index()
     history = history.loc[history["Close"].notna()]
     if history.empty:
-        raise MarketDataError(_unavailable(symbol, start, end))
+        raise PriceHistoryUnavailable(symbol, start, end)
     return history
 
 
@@ -135,10 +161,3 @@ def download_closes_and_dividends(
         else:
             dividends[symbol] = pd.Series(0.0, index=history.index)
     return pd.DataFrame(closes), pd.DataFrame(dividends)
-
-
-def _unavailable(symbol: str, start: date, end: date) -> str:
-    return (
-        f"No price data is available for {symbol} "
-        f"from {start.isoformat()} to {end.isoformat()}."
-    )
