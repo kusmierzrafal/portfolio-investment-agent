@@ -131,7 +131,7 @@ The model is asked to grow portfolio value over about one month while considerin
 
 Identified strategies also send the ticker and company name. Anonymized strategies send only a synthetic ID, such as A01, and the scaled series. Fully invested strategies cannot hold cash. CASH Allowed strategies may put any share of the portfolio in cash, including all of it.
 
-Python rejects weights that use an unknown ID, are negative or not finite, or do not sum to 1. It also rejects cash when the strategy is fully invested. A rejected response stops the backtest. Accepted weights then use the same fees, dividends, and benchmarks as the other strategies.
+Python rejects an unknown or missing ID, a negative or nonfinite weight, and a total of zero. It then divides the remaining weights by their total so they sum to 1. It also rejects cash when the strategy is fully invested. A rejected response stops the backtest. Accepted weights then use the same fees, dividends, and benchmarks as the other strategies.
 """
         ).strip()
     )

@@ -88,7 +88,7 @@ class TracingTests(unittest.TestCase):
 
         answers = [
             {"A01": 0.25, "A02": 0.75},
-            {"A01": 0.4, "A02": 0.4},
+            {"A01": 0.0, "A02": 0.0},
         ]
 
         def complete(model, api_key, messages, schema):
@@ -147,8 +147,8 @@ class TracingTests(unittest.TestCase):
         )
         self.assertEqual(success.updates[1]["output"]["validated_weights"], {"A01": 0.25, "A02": 0.75})
         self.assertEqual(failure.updates[-1]["level"], "ERROR")
-        self.assertIn("sum to 1", failure.updates[-1]["status_message"])
-        self.assertEqual(failure.updates[-1]["output"]["response"], {"A01": 0.4, "A02": 0.4})
+        self.assertIn("positive finite total", failure.updates[-1]["status_message"])
+        self.assertEqual(failure.updates[-1]["output"]["response"], {"A01": 0.0, "A02": 0.0})
         recorded = json.dumps(
             [
                 {"initial": item.initial, "updates": item.updates}

@@ -178,12 +178,19 @@ class AllocationValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(BacktestError, "CASH"):
             validate_allocation({"A01": 0.5, CASH: 0.5}, ("A01",), allow_cash=False)
 
+    def test_weights_totaling_more_than_one_are_normalized(self) -> None:
+        weights = validate_allocation({"A01": 0.51, "A02": 0.51}, ("A01", "A02"), allow_cash=False)
+        self.assertAlmostEqual(sum(weights.values()), 1.0)
+        self.assertAlmostEqual(weights["A01"], 0.5)
+        self.assertAlmostEqual(weights["A02"], 0.5)
+
     def test_invalid_weights_are_rejected(self) -> None:
         permitted = ("A01", "A02")
         cases = [
-            {"A01": 0.4, "A02": 0.4},
+            {"A01": 0.0, "A02": 0.0},
             {"A01": -0.1, "A02": 1.1},
             {"A01": float("nan"), "A02": 1.0},
+            {"A01": float("inf"), "A02": 0.0},
             {"A01": True, "A02": 0.0},
             {"A01": 1.0, "A99": 0.0},
             {"A01": 1.0},

@@ -23,7 +23,7 @@ from openai import (
     RateLimitError,
 )
 
-from backtesting.engine import WEIGHT_TOLERANCE, BacktestError, CASH
+from backtesting.engine import BacktestError, CASH
 from data.market import DOW_30
 from strategies.tracing import traced_decision
 
@@ -171,7 +171,7 @@ def build_allocation_request(
 
 
 def validate_allocation(payload, permitted: tuple[str, ...], *, allow_cash: bool) -> dict[str, float]:
-    """Accept only finite nonnegative weights for the permitted IDs."""
+    """Accept finite nonnegative weights for the permitted IDs and scale them to 1."""
     if not isinstance(payload, dict):
         raise BacktestError("The allocation must be an object of asset weights.")
     if not allow_cash and (CASH in payload or any(str(key).strip().upper() == CASH for key in payload)):
@@ -190,9 +190,10 @@ def validate_allocation(payload, permitted: tuple[str, ...], *, allow_cash: bool
         if value < 0.0:
             raise BacktestError(f"The weight for {asset} must be nonnegative.")
         weights[asset] = float(value)
-    if abs(sum(weights.values()) - 1.0) > WEIGHT_TOLERANCE:
-        raise BacktestError("Allocation weights must sum to 1.")
-    return weights
+    total = sum(weights.values())
+    if total == 0.0 or not math.isfinite(total):
+        raise BacktestError("Allocation weights must have a positive finite total.")
+    return {asset: value / total for asset, value in weights.items()}
 
 
 def translate_weights(weights: dict[str, float], id_to_symbol: dict[str, str]) -> dict[str, float]:

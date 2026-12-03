@@ -18,6 +18,8 @@ The model receives the last 61 scaled closing prices for each stock. Identified 
 
 The model is asked to grow portfolio value over about one month while considering the risk of losses. It is told that the portfolio is reviewed at the next monthly decision and that trades cost 0.1%. CASH Allowed strategies are also told that cash earns zero interest.
 
+Python rejects invalid asset IDs and weights that are negative, nonfinite, or total zero. It then scales the accepted weights so they sum to 1. The original model response and the scaled weights are both stored on the Langfuse decision.
+
 Tracing is optional. Export these before starting the app to send one Langfuse trace per LLM backtest:
 
 ```bash
