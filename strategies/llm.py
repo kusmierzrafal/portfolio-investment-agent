@@ -54,9 +54,21 @@ LLM_HISTORY_DAYS = (LLM_LOOKBACK + 1) * 3
 DEFAULT_MODEL = "gpt-6-luna"
 
 _SYSTEM_PROMPT = (
-    "Allocate the portfolio across the listed asset IDs. "
-    "Return one weight for every listed ID. "
-    "Each weight is nonnegative and the weights sum to 1."
+    "You are making a portfolio allocation decision.\n"
+    "\n"
+    "Choose target weights for the listed assets with the objective of growing "
+    "portfolio value over approximately one month, while considering the risk of losses.\n"
+    "\n"
+    "The portfolio will be reviewed at the next monthly decision. Purchases and sales "
+    "incur a transaction fee of 0.1% of the traded amount.\n"
+    "\n"
+    "Use the supplied historical price data to make your decision.\n"
+    "\n"
+    "Return one nonnegative weight for every listed asset ID. All weights must sum to 1."
+)
+_CASH_PROMPT = (
+    "CASH represents uninvested capital that earns zero interest. "
+    "You may allocate any portion of the portfolio to CASH."
 )
 
 
@@ -141,12 +153,14 @@ def build_allocation_request(
             lines.append(asset_id)
         lines.append(text)
     permitted = [asset_id for asset_id, _ in labels]
+    system = _SYSTEM_PROMPT
     if allow_cash:
         permitted.append(CASH)
         lines.append(CASH)
+        system = f"{system}\n\n{_CASH_PROMPT}"
     return AllocationRequest(
         messages=(
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {"role": "user", "content": "\n".join(lines)},
         ),
         schema=_allocation_schema(permitted),

@@ -123,6 +123,42 @@ class AllocationRequestTests(unittest.TestCase):
         self.assertEqual(request.id_to_symbol, {"A01": "MSFT", "A02": "AAPL"})
 
 
+_SYSTEM_PROMPT = (
+    "You are making a portfolio allocation decision.\n"
+    "\n"
+    "Choose target weights for the listed assets with the objective of growing "
+    "portfolio value over approximately one month, while considering the risk of losses.\n"
+    "\n"
+    "The portfolio will be reviewed at the next monthly decision. Purchases and sales "
+    "incur a transaction fee of 0.1% of the traded amount.\n"
+    "\n"
+    "Use the supplied historical price data to make your decision.\n"
+    "\n"
+    "Return one nonnegative weight for every listed asset ID. All weights must sum to 1."
+)
+_CASH_PROMPT = (
+    "CASH represents uninvested capital that earns zero interest. "
+    "You may allocate any portion of the portfolio to CASH."
+)
+
+
+class PromptTests(unittest.TestCase):
+    def test_system_prompt_adds_cash_instructions_only_when_permitted(self) -> None:
+        history = _history()
+        as_of = history.index[-1]
+        symbols = ("MSFT", "AAPL")
+        invested = build_allocation_request(
+            history, symbols, as_of, identified=True, allow_cash=False
+        )
+        cash = build_allocation_request(
+            history, symbols, as_of, identified=False, allow_cash=True
+        )
+        self.assertEqual(invested.messages[0]["content"], _SYSTEM_PROMPT)
+        self.assertEqual(cash.messages[0]["content"], f"{_SYSTEM_PROMPT}\n\n{_CASH_PROMPT}")
+        self.assertNotIn(_CASH_PROMPT, json.dumps(invested.messages))
+        self.assertEqual(invested.series, cash.series)
+
+
 class AllocationValidationTests(unittest.TestCase):
     def test_valid_weights_map_back_to_tickers(self) -> None:
         permitted = ("A01", "A02")

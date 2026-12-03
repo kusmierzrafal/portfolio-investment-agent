@@ -127,6 +127,8 @@ def _show_llm_methodology() -> None:
             """
 The model chooses weights at the opening close and at the first common close of each later month. It sees one scaled close series per stock: the last 60 completed sessions, plus the close that starts that window. Each series begins at 100. The request contains no dates and no raw prices.
 
+The model is asked to grow portfolio value over about one month while considering the risk of losses. It is told that the portfolio is reviewed at the next monthly decision and that purchases and sales cost 0.1% of the traded amount. CASH Allowed strategies are also told that cash earns zero interest and may receive any share of the portfolio.
+
 Identified strategies also send the ticker and company name. Anonymized strategies send only a synthetic ID, such as A01, and the scaled series. Fully invested strategies cannot hold cash. CASH Allowed strategies may put any share of the portfolio in cash, including all of it.
 
 Python rejects weights that use an unknown ID, are negative or not finite, or do not sum to 1. It also rejects cash when the strategy is fully invested. A rejected response stops the backtest. Accepted weights then use the same fees, dividends, and benchmarks as the other strategies.
